@@ -54,11 +54,19 @@ export class BootScene extends Phaser.Scene {
       frameWidth: 512,
       frameHeight: 512,
     });
+    this.load.spritesheet('player_akane_result', 'assets/sprites/player_akane_result_2x1.png', {
+      frameWidth: 512,
+      frameHeight: 512,
+    });
     this.load.spritesheet('cpu_sumire', 'assets/sprites/cpu_sumire_sheet_4x1.png', {
       frameWidth: 512,
       frameHeight: 512,
     });
     this.load.spritesheet('cpu_sumire_scoop', 'assets/sprites/cpu_sumire_scoop_2x1.png', {
+      frameWidth: 512,
+      frameHeight: 512,
+    });
+    this.load.spritesheet('cpu_sumire_result', 'assets/sprites/cpu_sumire_result_2x1.png', {
       frameWidth: 512,
       frameHeight: 512,
     });
@@ -83,8 +91,8 @@ export class BootScene extends Phaser.Scene {
   }
 
   /**
-   * Pre-bake all particle, shadow, ring, trail, and swing-arc textures into GPU memory once
-   * so gameplay renders via pure batched WebGL sprites with zero per-frame Graphics tessellation.
+   * Pre-bake all particle, shadow, ring, trail, aura, gloom, dust, confetti, and swing-arc
+   * textures into GPU memory once so gameplay renders via pure batched WebGL sprites.
    */
   private ensureUtilityTextures(): void {
     if (!this.textures.exists('petal_tex')) {
@@ -114,6 +122,147 @@ export class BootScene extends Phaser.Scene {
       g.fillStyle(0xffffff, 0.95);
       g.fillCircle(16, 16, 4);
       g.generateTexture('spark_tex', 32, 32);
+      g.destroy();
+    }
+    if (!this.textures.exists('confetti_tex')) {
+      // Crisp white paper confetti ribbon (tinted dynamically per particle in festive colors)
+      const g = this.add.graphics();
+      g.fillStyle(0xffffff, 1);
+      g.fillRoundedRect(6, 10, 20, 12, 3);
+      g.fillStyle(0xffffff, 0.55);
+      g.fillRect(8, 12, 16, 4);
+      g.generateTexture('confetti_tex', 32, 32);
+      g.destroy();
+    }
+    if (!this.textures.exists('dust_puff_tex')) {
+      // Soft courtyard sand/dust puff for footwork & landings
+      const g = this.add.graphics();
+      g.fillStyle(0xf5e2c4, 0.28);
+      g.fillCircle(32, 32, 26);
+      g.fillStyle(0xf9ebd4, 0.45);
+      g.fillCircle(28, 30, 18);
+      g.fillStyle(0xfff5e4, 0.6);
+      g.fillCircle(36, 34, 13);
+      g.generateTexture('dust_puff_tex', 64, 64);
+      g.destroy();
+    }
+    if (!this.textures.exists('lantern_glow_tex')) {
+      // Soft warm radial lantern / morning sunbeam glow (256x256 POT)
+      const canvasTex = this.textures.createCanvas('lantern_glow_tex', 256, 256);
+      if (canvasTex) {
+        const ctx = canvasTex.getContext();
+        const grad = ctx.createRadialGradient(128, 128, 6, 128, 128, 124);
+        grad.addColorStop(0, 'rgba(255, 240, 190, 0.72)');
+        grad.addColorStop(0.35, 'rgba(255, 192, 92, 0.32)');
+        grad.addColorStop(0.7, 'rgba(255, 126, 62, 0.1)');
+        grad.addColorStop(1, 'rgba(255, 120, 50, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, 256, 256);
+        canvasTex.refresh();
+      }
+    }
+    if (!this.textures.exists('aura_glow_tex')) {
+      // Golden festive sunburst aura for victory celebration & fortune showcase (256x256 POT)
+      const canvasTex = this.textures.createCanvas('aura_glow_tex', 256, 256);
+      if (canvasTex) {
+        const ctx = canvasTex.getContext();
+        const grad = ctx.createRadialGradient(128, 128, 12, 128, 128, 124);
+        grad.addColorStop(0, 'rgba(255, 248, 196, 0.85)');
+        grad.addColorStop(0.45, 'rgba(255, 206, 82, 0.38)');
+        grad.addColorStop(1, 'rgba(255, 180, 48, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, 256, 256);
+        // Subtle golden sun-rays
+        ctx.save();
+        ctx.translate(128, 128);
+        for (let i = 0; i < 12; i++) {
+          ctx.rotate((Math.PI * 2) / 12);
+          ctx.fillStyle = 'rgba(255, 236, 150, 0.16)';
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(-10, -120);
+          ctx.lineTo(10, -120);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+        canvasTex.refresh();
+      }
+    }
+    if (!this.textures.exists('gloom_lines_tex')) {
+      // Comic anime vertical blue-indigo gloom streaks (128x128 POT)
+      const canvasTex = this.textures.createCanvas('gloom_lines_tex', 128, 128);
+      if (canvasTex) {
+        const ctx = canvasTex.getContext();
+        const xs = [26, 46, 66, 86, 102];
+        const lens = [76, 98, 86, 94, 68];
+        xs.forEach((x, idx) => {
+          const len = lens[idx];
+          const grad = ctx.createLinearGradient(x, 12, x, 12 + len);
+          grad.addColorStop(0, 'rgba(58, 72, 138, 0.85)');
+          grad.addColorStop(0.65, 'rgba(92, 114, 184, 0.45)');
+          grad.addColorStop(1, 'rgba(110, 132, 200, 0)');
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = idx % 2 === 0 ? 5 : 3.5;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(x, 12 + (idx % 2) * 8);
+          ctx.lineTo(x, 12 + len);
+          ctx.stroke();
+        });
+        canvasTex.refresh();
+      }
+    }
+    if (!this.textures.exists('sweat_drop_tex')) {
+      // Comic anime teardrop sweat drop (64x64 POT)
+      const canvasTex = this.textures.createCanvas('sweat_drop_tex', 64, 64);
+      if (canvasTex) {
+        const ctx = canvasTex.getContext();
+        ctx.beginPath();
+        ctx.moveTo(32, 8);
+        ctx.bezierCurveTo(48, 28, 52, 46, 32, 56);
+        ctx.bezierCurveTo(12, 46, 16, 28, 32, 8);
+        ctx.closePath();
+        const grad = ctx.createLinearGradient(20, 10, 40, 56);
+        grad.addColorStop(0, '#e8fbff');
+        grad.addColorStop(0.55, '#86dcff');
+        grad.addColorStop(1, '#3d9ae8');
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.lineWidth = 3.5;
+        ctx.strokeStyle = '#1e4a7a';
+        ctx.stroke();
+        // Glossy specular highlight
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.beginPath();
+        ctx.ellipse(25, 34, 4, 8, -0.25, 0, Math.PI * 2);
+        ctx.fill();
+        canvasTex.refresh();
+      }
+    }
+    if (!this.textures.exists('ink_splash_tex')) {
+      // Expressive sumi-ink splash blot for point scored & penalty stamp (128x128 POT)
+      const g = this.add.graphics();
+      g.fillStyle(0x161214, 0.92);
+      g.fillCircle(64, 64, 24);
+      const blobs = [
+        [36, 44, 11],
+        [94, 46, 9],
+        [32, 82, 8],
+        [92, 84, 12],
+        [64, 28, 8],
+        [66, 98, 7],
+        [20, 62, 5],
+        [108, 66, 5],
+        [48, 26, 4],
+        [82, 24, 4],
+      ];
+      for (const [bx, by, br] of blobs) {
+        g.fillCircle(bx, by, br);
+        g.lineStyle(Math.max(2, br * 0.55), 0x161214, 0.88);
+        g.lineBetween(64, 64, bx, by);
+      }
+      g.generateTexture('ink_splash_tex', 128, 128);
       g.destroy();
     }
     if (!this.textures.exists('shadow_tex')) {
@@ -186,18 +335,16 @@ export class BootScene extends Phaser.Scene {
       const cy = 136;
       const rOuter = 112;
       const rInner = 88;
-      const startA = Math.PI * 0.64; // low below/behind
-      const endA = -Math.PI * 0.42; // high upward-forward
+      const startA = Math.PI * 0.64;
+      const endA = -Math.PI * 0.42;
       const steps = 28;
 
-      // Soft outer glow sweep (tapered thickness peaking in the upward sweep)
       for (let i = 0; i < steps; i++) {
         const t0 = i / steps;
         const t1 = (i + 1) / steps;
         const a0 = Phaser.Math.Linear(startA, endA, t0);
         const a1 = Phaser.Math.Linear(startA, endA, t1);
         const tMid = (t0 + t1) * 0.5;
-        // Taper: thin at bottom start, boldest along the upward lift, crisp tapered tip at top
         const env = Math.sin(Math.pow(tMid, 0.78) * Math.PI);
         const x0 = cx + Math.cos(a0) * rOuter;
         const y0 = cy + Math.sin(a0) * rOuter;
@@ -212,7 +359,6 @@ export class BootScene extends Phaser.Scene {
         g.lineBetween(x0, y0, x1, y1);
       }
 
-      // Secondary inner wind-ribbon curve for unmistakable upward scoop motion
       for (let i = 4; i < steps - 1; i++) {
         const t0 = i / steps;
         const t1 = (i + 1) / steps;
@@ -229,7 +375,6 @@ export class BootScene extends Phaser.Scene {
         g.lineBetween(x0, y0, x1, y1);
       }
 
-      // Crisp upward sparkle streaks near the high tip
       const tipX = cx + Math.cos(endA) * rOuter;
       const tipY = cy + Math.sin(endA) * rOuter;
       g.fillStyle(0xffffff, 0.95);

@@ -1,9 +1,11 @@
-export type GameScreen = 'title' | 'playing' | 'penalty' | 'gameover';
+export type GameScreen = 'title' | 'playing' | 'penalty' | 'celebration' | 'gameover';
 export type Side = 'player' | 'cpu';
 export type InputMode = 'mouse' | 'keyboard' | 'touch' | 'gamepad';
 export type HitQuality = 'perfect' | 'good';
 export type Difficulty = 'easy' | 'normal' | 'hard';
 export type SwingType = 'normal' | 'upper';
+
+export type FortuneRank = '大吉' | '中吉' | '小吉' | '吉' | '末吉' | '大凶';
 
 export interface DifficultyConfig {
   id: Difficulty;
@@ -102,6 +104,7 @@ export interface GameStateSnapshot {
   lives: number;
   cameraX: number;
   inputMode: InputMode;
+  fortuneRank: FortuneRank;
   playerScribbles: ScribbleType[];
   cpuScribbles: ScribbleType[];
   player: {
@@ -124,6 +127,7 @@ export interface GameHandle {
   startMatch(): void;
   setDifficulty?(diff: Difficulty): void;
   forceRoundEnd?(loser: Side): void;
+  forceMatchEnd?(playerWins: number): void;
 }
 
 declare global {

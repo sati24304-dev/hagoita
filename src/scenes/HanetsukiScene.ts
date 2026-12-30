@@ -1,4 +1,8 @@
 import Phaser from 'phaser';
+import {
+  ensureFortuneCalligraphyTexture,
+  getFortuneForWins,
+} from '../calligraphyRenderer';
 import { GameAudio } from '../gameAudio';
 import { MultiInputManager } from '../inputManager';
 import { drawAllScribbles, drawScribble } from '../inkRenderer';
@@ -27,6 +31,8 @@ const CPU_MIN_X = 1220;
 const CPU_MAX_X = 2060;
 const PLAYER_HOME_X = 640;
 const CPU_HOME_X = 1600;
+const PLAYER_RESULT_X = CENTER_X - 185;
+const CPU_RESULT_X = CENTER_X + 185;
 
 const PARALLAX_FAR = 0.18;
 const PARALLAX_MID = 0.52;
@@ -42,8 +48,11 @@ const QUICK_TAP_THRESHOLD = 0.14;
 const TRAIL_POOL_SIZE = 22;
 const GHOST_POOL_SIZE = 4;
 const WIND_POOL_SIZE = 16;
-const BURST_POOL_SIZE = 56;
+const BURST_POOL_SIZE = 84;
+const CONFETTI_POOL_SIZE = 32;
 const CALLOUT_POOL_SIZE = 6;
+
+const CONFETTI_COLORS = [0xff4b3e, 0xffd24d, 0xfff7e6, 0xff94b8, 0x56d896, 0x70d6ff];
 
 const FONT_DISPLAY =
   '"Hiragino Mincho ProN", "Yu Mincho", "Hiragino Kaku Gothic ProN", "Yu Gothic", "IPAPGothic", "WenQuanYi Zen Hei", serif';
@@ -56,6 +65,16 @@ interface Petal {
   vy: number;
   rotSpeed: number;
   swayPhase: number;
+}
+
+interface ConfettiPiece {
+  sprite: Phaser.GameObjects.Image;
+  vx: number;
+  vy: number;
+  rotSpeed: number;
+  swayPhase: number;
+  flutterSpeed: number;
+  baseScale: number;
 }
 
 interface FloatingCallout {
@@ -75,6 +94,7 @@ interface BurstParticle {
   life: number;
   maxLife: number;
   startScale: number;
+  rotSpeed: number;
 }
 
 interface WindStreak {
@@ -126,6 +146,18 @@ const SUMIRE_SCOOP_FACE_ANCHORS: readonly FaceAnchor[] = [
   { x: 231, y: 226, rx: 20, ry: 30 }, // 1: scoop follow-through (upward lift)
 ];
 
+// Measured per-frame face centers & radii on player_akane_result_2x1.png (frames 0: victory, 1: defeat)
+const AKANE_RESULT_FACE_ANCHORS: readonly FaceAnchor[] = [
+  { x: 261, y: 235, rx: 22, ry: 28 }, // 0: victory jump
+  { x: 269, y: 244, rx: 21, ry: 28 }, // 1: defeat slump
+];
+
+// Measured per-frame face centers & radii on cpu_sumire_result_2x1.png (frames 0: victory, 1: defeat)
+const SUMIRE_RESULT_FACE_ANCHORS: readonly FaceAnchor[] = [
+  { x: 270, y: 232, rx: 22, ry: 28 }, // 0: victory jump
+  { x: 255, y: 244, rx: 21, ry: 28 }, // 1: defeat slump
+];
+
 export class HanetsukiScene extends Phaser.Scene {
   private audio!: GameAudio;
   private inputMgr!: MultiInputManager;
@@ -162,9 +194,17 @@ export class HanetsukiScene extends Phaser.Scene {
   private haneShadow!: Phaser.GameObjects.Image;
   private timingRingSprite!: Phaser.GameObjects.Image;
   private impactRingSprite!: Phaser.GameObjects.Image;
+  private impactRing2Sprite!: Phaser.GameObjects.Image;
+  private impactFlashSprite!: Phaser.GameObjects.Image;
+  private inkSplashSprite!: Phaser.GameObjects.Image;
   private impactRingTimer = 0;
   private impactRingMaxTimer = 0.28;
   private impactRingMaxScale = 2.4;
+  private impactRing2Timer = 0;
+  private impactRing2MaxTimer = 0.36;
+  private impactRing2MaxScale = 3.1;
+  private impactFlashTimer = 0;
+  private inkSplashTimer = 0;
   private playerSwingArcSprite!: Phaser.GameObjects.Image;
   private cpuSwingArcSprite!: Phaser.GameObjects.Image;
   private playerArcTimer = 0;
@@ -179,6 +219,14 @@ export class HanetsukiScene extends Phaser.Scene {
   private cpuArcBaseScale = 1;
   private cpuArcStartX = 0;
   private cpuArcStartY = 0;
+
+  // Ambient lantern glows & post-match character celebration VFX
+  private lanternGlows: { sprite: Phaser.GameObjects.Image; baseAlpha: number; phase: number }[] = [];
+  private winnerAuraSprite!: Phaser.GameObjects.Image;
+  private loserGloomSprite!: Phaser.GameObjects.Image;
+  private loserSweatSprite!: Phaser.GameObjects.Image;
+  private confettiContainer!: Phaser.GameObjects.Container;
+  private confettiPool: ConfettiPiece[] = [];
 
   // Charge gauge (GPU rectangles + label at player's feet)
   private chargeContainer!: Phaser.GameObjects.Container;
@@ -223,6 +271,8 @@ export class HanetsukiScene extends Phaser.Scene {
   // Character kinematics
   private playerX = PLAYER_HOME_X;
   private playerVx = 0;
+  private playerPrevVx = 0;
+  private playerDustTimer = 0;
   private playerSwingTimer = 0;
   private playerSwingDuration = 0.26;
   private playerSwingActive = 0;
@@ -241,6 +291,8 @@ export class HanetsukiScene extends Phaser.Scene {
 
   private cpuX = CPU_HOME_X;
   private cpuVx = 0;
+  private cpuPrevVx = 0;
+  private cpuDustTimer = 0;
   private cpuSwingTimer = 0;
   private cpuSwingDuration = 0.26;
   private cpuSwingType: SwingType = 'normal';
@@ -251,6 +303,18 @@ export class HanetsukiScene extends Phaser.Scene {
   private cpuTargetX = CPU_HOME_X;
   private cpuReactionDelay = 0;
   private cpuMissBias = 0;
+
+  // Post-match celebration & result stamp animation state
+  private celebrationTimer = 0;
+  private celebrationJumpCount = 0;
+  private celebrationSparkTimer = 0;
+  private resultRevealTimer = 0;
+  private resultStampPlayed = false;
+  private resultFortuneSprite?: Phaser.GameObjects.Image;
+  private resultFortuneAura?: Phaser.GameObjects.Image;
+  private resultFortuneBaseScale = 1;
+  private resultFortuneX = 0;
+  private resultFortuneY = 0;
 
   // Shuttlecock kinematics
   private haneX = PLAYER_HOME_X + 58;
@@ -281,6 +345,7 @@ export class HanetsukiScene extends Phaser.Scene {
   private penaltyDone = false;
   private penaltyOldInkDirty = true;
   private penaltyNewInkFinished = false;
+  private penaltyStampSplash?: Phaser.GameObjects.Image;
 
   // UI Containers
   private hudContainer!: Phaser.GameObjects.Container;
@@ -317,7 +382,7 @@ export class HanetsukiScene extends Phaser.Scene {
   private touchUpperRect = new Phaser.Geom.Rectangle(0, 0, 76, 76);
   private touchUpperPointerId: number | null = null;
 
-  // Center banner (round start / point scored)
+  // Center banner (round start / point scored / match result)
   private bannerContainer!: Phaser.GameObjects.Container;
   private bannerBg!: Phaser.GameObjects.Graphics;
   private bannerText!: Phaser.GameObjects.Text;
@@ -373,6 +438,8 @@ export class HanetsukiScene extends Phaser.Scene {
     this.midShrineImages = [];
     this.groundImages = [];
     this.fgSilhouetteImages = [];
+    this.lanternGlows = [];
+    this.confettiPool = [];
     this.petals = [];
     this.fgPetals = [];
     this.calloutPool = [];
@@ -384,7 +451,13 @@ export class HanetsukiScene extends Phaser.Scene {
     this.elapsedTime = 0;
     this.camX = CENTER_X;
     this.playerX = PLAYER_HOME_X;
+    this.playerVx = 0;
+    this.playerPrevVx = 0;
+    this.playerDustTimer = 0;
     this.cpuX = CPU_HOME_X;
+    this.cpuVx = 0;
+    this.cpuPrevVx = 0;
+    this.cpuDustTimer = 0;
     this.cpuTargetX = CPU_HOME_X;
     this.cpuMissBias = 0;
     this.haneGravityMult = 1;
@@ -399,10 +472,21 @@ export class HanetsukiScene extends Phaser.Scene {
     this.cpuSwingType = 'normal';
     this.cpuSwingDuration = 0.26;
     this.impactRingTimer = 0;
+    this.impactRing2Timer = 0;
+    this.impactFlashTimer = 0;
+    this.inkSplashTimer = 0;
     this.haneWindEmitTimer = 0;
     this.touchSwingPointerId = null;
     this.touchUpperPointerId = null;
     this.lastTitleLayoutKey = '';
+    this.celebrationTimer = 0;
+    this.celebrationJumpCount = 0;
+    this.celebrationSparkTimer = 0;
+    this.resultRevealTimer = 0;
+    this.resultStampPlayed = false;
+    this.resultFortuneSprite = undefined;
+    this.resultFortuneAura = undefined;
+    this.penaltyStampSplash = undefined;
   }
 
   create(): void {
@@ -415,10 +499,14 @@ export class HanetsukiScene extends Phaser.Scene {
 
     this.buildWorld();
     this.buildHud();
+    this.buildConfettiOverlay();
     this.buildBanner();
     this.buildTitleOverlay();
     this.buildPenaltyOverlay();
     this.buildResultOverlay();
+    this.uiRoot.bringToTop(this.confettiContainer);
+    this.uiRoot.bringToTop(this.resultContainer);
+    this.uiRoot.bringToTop(this.bannerContainer);
     this.uiRoot.bringToTop(this.muteBtnContainer);
 
     // Multi-input manager with fast linear screen->world X projection
@@ -465,8 +553,6 @@ export class HanetsukiScene extends Phaser.Scene {
     this.worldRoot.add(this.farLayer);
 
     // 2. Midground Layer (中景: 鳥居・社殿・五重塔・梅の木, parallax = 0.52, seamless 3-tile loop)
-    // Positioned so building foundations, kadomatsu, torii feet, and shrine courtyard ground
-    // sit cleanly above the foreground stone curb (~y=526) while keeping deep parallax.
     this.midLayer = this.add.container(0, 0);
     const midTileW = 1280;
     const midTileH = 640;
@@ -476,6 +562,22 @@ export class HanetsukiScene extends Phaser.Scene {
       midImg.setDisplaySize(midTileW, midTileH);
       this.midLayer.add(midImg);
       this.midShrineImages.push(midImg);
+    }
+
+    // Warm swaying New Year lantern & morning sunbeam glows in midground (additive GPU sprites)
+    const glowSpots = [
+      { x: CENTER_X - 540, y: 210, scale: 1.5, alpha: 0.24, phase: 0.2 },
+      { x: CENTER_X - 110, y: 170, scale: 1.85, alpha: 0.28, phase: 1.7 },
+      { x: CENTER_X + 260, y: 195, scale: 1.6, alpha: 0.24, phase: 3.1 },
+      { x: CENTER_X + 610, y: 220, scale: 1.45, alpha: 0.22, phase: 4.6 },
+    ];
+    for (const gSpot of glowSpots) {
+      const glow = this.add.image(gSpot.x, gSpot.y, 'lantern_glow_tex');
+      glow.setScale(gSpot.scale);
+      glow.setAlpha(gSpot.alpha);
+      glow.setBlendMode(Phaser.BlendModes.ADD);
+      this.midLayer.add(glow);
+      this.lanternGlows.push({ sprite: glow, baseAlpha: gSpot.alpha, phase: gSpot.phase });
     }
     this.worldRoot.add(this.midLayer);
 
@@ -505,12 +607,32 @@ export class HanetsukiScene extends Phaser.Scene {
     this.haneShadow.setVisible(false);
     this.worldRoot.add([this.playerShadow, this.cpuShadow, this.haneShadow]);
 
-    // Pre-baked timing ring & charged impact shockwave ring
+    // Winner radiant golden aura behind characters during post-match celebration
+    this.winnerAuraSprite = this.add.image(CENTER_X, GROUND_Y - 115, 'aura_glow_tex');
+    this.winnerAuraSprite.setBlendMode(Phaser.BlendModes.ADD);
+    this.winnerAuraSprite.setScale(1.35);
+    this.winnerAuraSprite.setVisible(false);
+    this.worldRoot.add(this.winnerAuraSprite);
+
+    // Pre-baked timing ring, double shockwave rings, radial impact flash, & ground ink splash
     this.timingRingSprite = this.add.image(this.haneX, this.haneY, 'timing_ring_tex');
     this.timingRingSprite.setVisible(false);
     this.impactRingSprite = this.add.image(0, 0, 'impact_ring_tex');
     this.impactRingSprite.setVisible(false);
-    this.worldRoot.add([this.timingRingSprite, this.impactRingSprite]);
+    this.impactRing2Sprite = this.add.image(0, 0, 'impact_ring_tex');
+    this.impactRing2Sprite.setVisible(false);
+    this.impactFlashSprite = this.add.image(0, 0, 'aura_glow_tex');
+    this.impactFlashSprite.setBlendMode(Phaser.BlendModes.ADD);
+    this.impactFlashSprite.setVisible(false);
+    this.inkSplashSprite = this.add.image(0, 0, 'ink_splash_tex');
+    this.inkSplashSprite.setVisible(false);
+    this.worldRoot.add([
+      this.timingRingSprite,
+      this.impactRingSprite,
+      this.impactRing2Sprite,
+      this.impactFlashSprite,
+      this.inkSplashSprite,
+    ]);
 
     // Pooled trail dots (22 sprites for blazing long trails)
     for (let i = 0; i < TRAIL_POOL_SIZE; i++) {
@@ -564,6 +686,14 @@ export class HanetsukiScene extends Phaser.Scene {
     this.cpuFaceInkGfx = this.add.graphics();
     this.cpuFaceInkGfx.setVisible(false);
 
+    // Comic gloom lines & sweat drop for the defeated character
+    this.loserGloomSprite = this.add.image(0, 0, 'gloom_lines_tex');
+    this.loserGloomSprite.setScale(0.85);
+    this.loserGloomSprite.setVisible(false);
+    this.loserSweatSprite = this.add.image(0, 0, 'sweat_drop_tex');
+    this.loserSweatSprite.setScale(0.46);
+    this.loserSweatSprite.setVisible(false);
+
     // Reusable pre-baked swing arc sprites (normal & upper)
     this.playerSwingArcSprite = this.add.image(this.playerX + 52, GROUND_Y - 118, 'swing_arc_side_tex');
     this.playerSwingArcSprite.setVisible(false);
@@ -581,6 +711,8 @@ export class HanetsukiScene extends Phaser.Scene {
       this.playerFaceInkGfx,
       this.cpuSprite,
       this.cpuFaceInkGfx,
+      this.loserGloomSprite,
+      this.loserSweatSprite,
       this.playerSwingArcSprite,
       this.cpuSwingArcSprite,
       this.haneSprite,
@@ -629,6 +761,7 @@ export class HanetsukiScene extends Phaser.Scene {
         life: 0,
         maxLife: 0.4,
         startScale: 1,
+        rotSpeed: 0,
       });
     }
 
@@ -655,21 +788,22 @@ export class HanetsukiScene extends Phaser.Scene {
       });
     }
 
-    // Gentle drifting New Year plum petals in midground plane
-    for (let i = 0; i < 12; i++) {
+    // Gentle drifting New Year sakura & plum petals in midground plane
+    for (let i = 0; i < 16; i++) {
       const sp = this.add.image(
         Phaser.Math.Between(0, WORLD_W),
         Phaser.Math.Between(0, WORLD_H),
         'petal_tex'
       );
-      sp.setScale(Phaser.Math.FloatBetween(0.45, 0.8));
-      sp.setAlpha(Phaser.Math.FloatBetween(0.45, 0.78));
+      sp.setScale(Phaser.Math.FloatBetween(0.45, 0.85));
+      sp.setAlpha(Phaser.Math.FloatBetween(0.45, 0.8));
+      if (i % 3 === 0) sp.setTint(0xfff0f5);
       this.worldRoot.add(sp);
       this.petals.push({
         sprite: sp,
-        vx: Phaser.Math.FloatBetween(-26, -10),
-        vy: Phaser.Math.FloatBetween(18, 40),
-        rotSpeed: Phaser.Math.FloatBetween(-1.3, 1.3),
+        vx: Phaser.Math.FloatBetween(-28, -10),
+        vy: Phaser.Math.FloatBetween(18, 42),
+        rotSpeed: Phaser.Math.FloatBetween(-1.4, 1.4),
         swayPhase: Phaser.Math.FloatBetween(0, Math.PI * 2),
       });
     }
@@ -688,7 +822,7 @@ export class HanetsukiScene extends Phaser.Scene {
     }
 
     // Larger foreground petals sweeping past at 1.32x parallax for vivid 3D depth
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 7; i++) {
       const sp = this.add.image(
         Phaser.Math.Between(-200, WORLD_W + 200),
         Phaser.Math.Between(0, WORLD_H),
@@ -706,6 +840,43 @@ export class HanetsukiScene extends Phaser.Scene {
       });
     }
     this.worldRoot.add(this.fgLayer);
+  }
+
+  private buildConfettiOverlay(): void {
+    this.confettiContainer = this.add.container(0, 0);
+    this.confettiContainer.setVisible(false);
+    this.uiRoot.add(this.confettiContainer);
+
+    const w = Math.max(800, this.scale.width);
+    const h = Math.max(600, this.scale.height);
+    for (let i = 0; i < CONFETTI_POOL_SIZE; i++) {
+      const isPetal = i % 3 === 0;
+      const sp = this.add.image(
+        Phaser.Math.Between(0, w),
+        Phaser.Math.Between(-h, h),
+        isPetal ? 'petal_tex' : 'confetti_tex'
+      );
+      if (!isPetal) {
+        sp.setTint(CONFETTI_COLORS[i % CONFETTI_COLORS.length]);
+      } else {
+        sp.setTint(i % 6 === 0 ? 0xffd6e6 : 0xffb3cc);
+      }
+      const baseScale = isPetal
+        ? Phaser.Math.FloatBetween(0.65, 1.15)
+        : Phaser.Math.FloatBetween(0.45, 0.85);
+      sp.setScale(baseScale);
+      sp.setAlpha(Phaser.Math.FloatBetween(0.75, 0.96));
+      this.confettiContainer.add(sp);
+      this.confettiPool.push({
+        sprite: sp,
+        vx: Phaser.Math.FloatBetween(-36, 36),
+        vy: Phaser.Math.FloatBetween(68, 150),
+        rotSpeed: Phaser.Math.FloatBetween(-4.2, 4.2),
+        swayPhase: Phaser.Math.FloatBetween(0, Math.PI * 2),
+        flutterSpeed: Phaser.Math.FloatBetween(4, 9),
+        baseScale,
+      });
+    }
   }
 
   private drawCourtMarkings(): void {
@@ -980,6 +1151,12 @@ export class HanetsukiScene extends Phaser.Scene {
           this.setScreen('title');
           return;
         }
+      }
+
+      if (this.screen === 'celebration' && this.celebrationTimer >= 0.75) {
+        this.audio.playUiClick();
+        this.enterGameOverScreen();
+        return;
       }
 
       if (this.screen === 'penalty' && this.penaltyDone) {
@@ -1261,6 +1438,11 @@ export class HanetsukiScene extends Phaser.Scene {
     this.penaltyBrush.setOrigin(0.84, 0.87);
     this.penaltyBrush.setScale(isShort ? 0.44 : 0.56);
 
+    this.penaltyStampSplash = this.add.image(cx, this.penaltyPortraitY, 'ink_splash_tex');
+    this.penaltyStampSplash.setScale(isShort ? 1.0 : 1.35);
+    this.penaltyStampSplash.setAlpha(0);
+    this.penaltyStampSplash.setVisible(false);
+
     this.penaltyDescText = this.add
       .text(cx, cy + cardH / 2 - (isShort ? 50 : 62), '', {
         fontFamily: FONT_UI,
@@ -1286,6 +1468,7 @@ export class HanetsukiScene extends Phaser.Scene {
       this.penaltyPortrait,
       this.penaltyOldInkGfx,
       this.penaltyNewInkGfx,
+      this.penaltyStampSplash,
       this.penaltyBrush,
       this.penaltyDescText,
       this.penaltyContinueText,
@@ -1300,21 +1483,25 @@ export class HanetsukiScene extends Phaser.Scene {
 
   private rebuildResultOverlay(w: number, h: number): void {
     this.resultContainer.removeAll(true);
-    const isShort = h < 450;
-    const isNarrow = w < 560;
+    this.resultFortuneSprite = undefined;
+    this.resultFortuneAura = undefined;
 
+    const isShort = h < 450;
+    const isNarrow = w < 640;
+
+    // Lighter dim so the joyfully jumping winner & slumped loser remain subtly visible behind!
     const dim = this.add.graphics();
-    dim.fillStyle(0x1b0b08, 0.72);
+    dim.fillStyle(0x1b0b08, 0.52);
     dim.fillRect(0, 0, w, h);
     this.resultContainer.add(dim);
 
-    const cardW = Math.min(w - 28, isNarrow ? 360 : 620);
-    const cardH = Math.min(h - 20, isShort ? 356 : 478);
+    const cardW = Math.min(w - 24, isNarrow ? 368 : 690);
+    const cardH = Math.min(h - 16, isShort ? 368 : isNarrow ? 560 : 492);
     const cx = w / 2;
     const cy = h / 2;
 
     const card = this.add.graphics();
-    card.fillStyle(0xfdf4e4, 0.98);
+    card.fillStyle(0xfdf4e4, 0.96);
     card.fillRoundedRect(cx - cardW / 2, cy - cardH / 2, cardW, cardH, 22);
     card.lineStyle(5, 0xd9a134, 1);
     card.strokeRoundedRect(cx - cardW / 2, cy - cardH / 2, cardW, cardH, 22);
@@ -1323,12 +1510,15 @@ export class HanetsukiScene extends Phaser.Scene {
     this.resultContainer.add(card);
 
     const playerWon = this.playerScore > this.cpuScore;
+    const fortune = getFortuneForWins(this.playerScore);
+    const fortuneTexKey = ensureFortuneCalligraphyTexture(this, this.playerScore);
+
     const headerMsg = playerWon ? '🎊 勝利！あかねの勝ち！ 🎊' : '🖌️ 惜敗…すみれの勝ち！ 🖌️';
 
     const title = this.add
-      .text(cx, cy - cardH / 2 + (isShort ? 26 : 36), headerMsg, {
+      .text(cx, cy - cardH / 2 + (isShort ? 24 : 34), headerMsg, {
         fontFamily: FONT_DISPLAY,
-        fontSize: isNarrow ? '22px' : isShort ? '26px' : '32px',
+        fontSize: isNarrow ? '21px' : isShort ? '24px' : '30px',
         fontStyle: 'bold',
         color: playerWon ? '#b81f16' : '#3a2b70',
       })
@@ -1338,11 +1528,11 @@ export class HanetsukiScene extends Phaser.Scene {
     const scoreLine = this.add
       .text(
         cx,
-        cy - cardH / 2 + (isShort ? 56 : 72),
+        cy - cardH / 2 + (isShort ? 50 : 66),
         `最終結果（${diffLabel}）　あかね ${this.playerScore} － ${this.cpuScore} すみれ`,
         {
           fontFamily: FONT_UI,
-          fontSize: isNarrow ? '14px' : '17px',
+          fontSize: isNarrow ? '13px' : '16px',
           fontStyle: 'bold',
           color: '#3c2419',
         }
@@ -1351,10 +1541,29 @@ export class HanetsukiScene extends Phaser.Scene {
 
     this.resultContainer.add([title, scoreLine]);
 
-    const pSize = isShort ? 130 : isNarrow ? 138 : 180;
-    const offsetX = isNarrow ? cardW * 0.25 : 148;
-    const pY = cy + (isShort ? 2 : 6);
+    // Responsive placement for Colorful New Year Calligraphy Fortune + Portraits
+    const pSize = isShort ? 108 : isNarrow ? 108 : 148;
+    const offsetX = isNarrow ? cardW * 0.25 : cardW * 0.345;
+    const pY = isNarrow
+      ? cy + (isShort ? 42 : 76)
+      : cy + (isShort ? 4 : 6);
 
+    this.resultFortuneX = cx;
+    this.resultFortuneY = isNarrow
+      ? cy - cardH / 2 + (isShort ? 116 : 148)
+      : cy - (isShort ? 4 : 6);
+    this.resultFortuneBaseScale = isShort ? 0.56 : isNarrow ? 0.68 : 0.66;
+
+    // Golden rotating aura behind lucky calligraphy fortune
+    if (fortune.isLucky) {
+      const aura = this.add.image(this.resultFortuneX, this.resultFortuneY, 'aura_glow_tex');
+      aura.setScale(this.resultFortuneBaseScale * 1.45);
+      aura.setAlpha(0.75);
+      this.resultContainer.add(aura);
+      this.resultFortuneAura = aura;
+    }
+
+    // Portraits with accumulated sumi-ink scribbles
     const entries: {
       side: Side;
       x: number;
@@ -1397,34 +1606,56 @@ export class HanetsukiScene extends Phaser.Scene {
       drawAllScribbles(inkGfx, e.scribbles, e.x, faceCenterY, faceRad);
 
       const badgeText = e.isWinner
-        ? `👑 勝者（落書き ${e.scribbles.length}個）`
+        ? `👑 勝者（落書き ${e.scribbles.length}）`
         : e.scribbles.length >= 3
-          ? `🖌️ 墨まみれ！（${e.scribbles.length}個）`
-          : `🖌️ 敗者（落書き ${e.scribbles.length}個）`;
+          ? `🖌️ 墨まみれ！（${e.scribbles.length}）`
+          : `🖌️ 敗者（落書き ${e.scribbles.length}）`;
 
       const lbl = this.add
-        .text(e.x, pY + pSize * 0.54, `${e.name}\n${badgeText}`, {
+        .text(e.x, pY + pSize * 0.53, `${e.name}\n${badgeText}`, {
           fontFamily: FONT_UI,
-          fontSize: isNarrow ? '13px' : '15px',
+          fontSize: isNarrow ? '12px' : '14px',
           fontStyle: 'bold',
           color: e.isWinner ? '#9c5f00' : '#3a2720',
           align: 'center',
-          lineSpacing: 3,
+          lineSpacing: 2,
         })
         .setOrigin(0.5, 0);
 
       this.resultContainer.add([frame, img, inkGfx, lbl]);
     }
 
+    // Colorful New Year Calligraphy Fortune Plaque (習字・おみくじ)
+    const fortuneSprite = this.add.image(this.resultFortuneX, this.resultFortuneY, fortuneTexKey);
+    const alreadyRevealed = this.resultRevealTimer >= 0.45;
+    fortuneSprite.setScale(
+      alreadyRevealed ? this.resultFortuneBaseScale : this.resultFortuneBaseScale * 2.15
+    );
+    fortuneSprite.setAlpha(alreadyRevealed ? 1 : 0);
+    this.resultFortuneSprite = fortuneSprite;
+    this.resultContainer.add(fortuneSprite);
+
+    const fortuneSubY = this.resultFortuneY + 192 * this.resultFortuneBaseScale * 0.5 + (isShort ? 8 : 13);
+    const fortuneSub = this.add
+      .text(cx, fortuneSubY, fortune.subtitle, {
+        fontFamily: FONT_DISPLAY,
+        fontSize: isNarrow ? '13px' : isShort ? '13px' : '15px',
+        fontStyle: 'bold',
+        color: fortune.wins === 0 ? '#7a1622' : '#7a2b14',
+        align: 'center',
+      })
+      .setOrigin(0.5);
+    this.resultContainer.add(fortuneSub);
+
     // Play again & Title buttons side by side
-    const btnY = cy + cardH / 2 - (isShort ? 34 : 42);
+    const btnY = cy + cardH / 2 - (isShort ? 30 : 40);
     const replayW = isNarrow ? 174 : 210;
     const titleW = isNarrow ? 124 : 150;
     const gap = 14;
     const totalBtnsW = replayW + titleW + gap;
     const replayX = cx - totalBtnsW / 2 + replayW / 2;
     const titleBtnX = cx + totalBtnsW / 2 - titleW / 2;
-    const btnH = isShort ? 44 : 52;
+    const btnH = isShort ? 42 : 50;
 
     this.resultReplayBtnRect.setTo(replayX - replayW / 2, btnY - btnH / 2, replayW, btnH);
     this.resultTitleBtnRect.setTo(titleBtnX - titleW / 2, btnY - btnH / 2, titleW, btnH);
@@ -1443,7 +1674,7 @@ export class HanetsukiScene extends Phaser.Scene {
     const replayLabel = this.add
       .text(replayX, btnY, 'もう一度遊ぶ', {
         fontFamily: FONT_DISPLAY,
-        fontSize: isNarrow ? '19px' : '22px',
+        fontSize: isNarrow ? '18px' : '22px',
         fontStyle: 'bold',
         color: '#fffdf7',
         stroke: '#5e120d',
@@ -1454,7 +1685,7 @@ export class HanetsukiScene extends Phaser.Scene {
     const titleBtnLabel = this.add
       .text(titleBtnX, btnY, 'タイトルへ', {
         fontFamily: FONT_UI,
-        fontSize: isNarrow ? '15px' : '17px',
+        fontSize: isNarrow ? '14px' : '17px',
         fontStyle: 'bold',
         color: '#ffecc8',
       })
@@ -1623,10 +1854,14 @@ export class HanetsukiScene extends Phaser.Scene {
     let desiredX = CENTER_X;
     let panSpeed = 6.2;
 
-    if (this.screen === 'title' || this.screen === 'gameover') {
+    if (this.screen === 'title') {
       // Gentle scenic drift across the shrine courtyard to showcase parallax depth
       desiredX = CENTER_X + Math.sin(this.elapsedTime * 0.38) * 180;
       panSpeed = 3.0;
+    } else if (this.screen === 'celebration' || this.screen === 'gameover') {
+      // Frame both Akane and Sumire cleanly side-by-side in the courtyard center
+      desiredX = CENTER_X;
+      panSpeed = 8.0;
     } else if (this.screen === 'playing') {
       if (this.haneActive) {
         if (this.haneLastHitter === 'player') {
@@ -1801,14 +2036,20 @@ export class HanetsukiScene extends Phaser.Scene {
   }
 
   private syncCharacterFaceInk(): void {
+    const pKey = this.playerSprite?.texture?.key;
     const playerAnchors =
-      this.playerSprite?.texture?.key === 'player_akane_scoop'
-        ? AKANE_SCOOP_FACE_ANCHORS
-        : AKANE_FACE_ANCHORS;
+      pKey === 'player_akane_result'
+        ? AKANE_RESULT_FACE_ANCHORS
+        : pKey === 'player_akane_scoop'
+          ? AKANE_SCOOP_FACE_ANCHORS
+          : AKANE_FACE_ANCHORS;
+    const cKey = this.cpuSprite?.texture?.key;
     const cpuAnchors =
-      this.cpuSprite?.texture?.key === 'cpu_sumire_scoop'
-        ? SUMIRE_SCOOP_FACE_ANCHORS
-        : SUMIRE_FACE_ANCHORS;
+      cKey === 'cpu_sumire_result'
+        ? SUMIRE_RESULT_FACE_ANCHORS
+        : cKey === 'cpu_sumire_scoop'
+          ? SUMIRE_SCOOP_FACE_ANCHORS
+          : SUMIRE_FACE_ANCHORS;
 
     this.syncOneCharacterFaceInk(
       this.playerSprite,
@@ -1860,9 +2101,17 @@ export class HanetsukiScene extends Phaser.Scene {
   private setScreen(next: GameScreen): void {
     this.screen = next;
     this.titleContainer.setVisible(next === 'title');
-    this.hudContainer.setVisible(next === 'playing' || next === 'penalty');
+    this.hudContainer.setVisible(next === 'playing' || next === 'penalty' || next === 'celebration');
     this.penaltyContainer.setVisible(next === 'penalty');
     this.resultContainer.setVisible(next === 'gameover');
+    this.confettiContainer.setVisible(next === 'celebration' || next === 'gameover');
+
+    const isPostMatch = next === 'celebration' || next === 'gameover';
+    if (!isPostMatch) {
+      this.winnerAuraSprite.setVisible(false);
+      this.loserGloomSprite.setVisible(false);
+      this.loserSweatSprite.setVisible(false);
+    }
 
     const showTouch =
       next === 'playing' &&
@@ -1875,18 +2124,26 @@ export class HanetsukiScene extends Phaser.Scene {
       this.inputMgr?.clearHolds();
       this.cpuOffscreenContainer.setVisible(false);
       this.haneOffscreenContainer.setVisible(false);
-      this.shakeTimer = 0;
-      this.bannerTimer = 0;
-      this.bannerContainer.setVisible(false);
+      if (next !== 'celebration' && next !== 'gameover') {
+        this.shakeTimer = 0;
+        this.bannerTimer = 0;
+        this.bannerContainer.setVisible(false);
+      }
       this.playerArcTimer = 0;
       this.cpuArcTimer = 0;
       this.impactRingTimer = 0;
+      this.impactRing2Timer = 0;
+      this.impactFlashTimer = 0;
       this.playerSwingArcSprite.setVisible(false);
       this.cpuSwingArcSprite.setVisible(false);
       this.impactRingSprite.setVisible(false);
+      this.impactRing2Sprite.setVisible(false);
+      this.impactFlashSprite.setVisible(false);
     }
 
     if (next === 'title') {
+      this.playerX = PLAYER_HOME_X;
+      this.cpuX = CPU_HOME_X;
       this.rebuildTitleOverlay(this.scale.width, this.scale.height);
     } else if (next === 'gameover') {
       this.rebuildResultOverlay(this.scale.width, this.scale.height);
@@ -1906,6 +2163,10 @@ export class HanetsukiScene extends Phaser.Scene {
     this.cpuScribbles = [];
     this.playerX = PLAYER_HOME_X;
     this.cpuX = CPU_HOME_X;
+    this.playerVx = 0;
+    this.playerPrevVx = 0;
+    this.cpuVx = 0;
+    this.cpuPrevVx = 0;
     this.camX = Phaser.Math.Clamp(PLAYER_HOME_X + 220, this.camMinX, this.camMaxX);
     this.applyCameraTransform(0, 0);
     this.setCharacterPose(this.playerSprite, 'player_akane', 0);
@@ -1913,6 +2174,7 @@ export class HanetsukiScene extends Phaser.Scene {
     this.playerSprite.clearTint();
     this.setCharacterPose(this.cpuSprite, 'cpu_sumire', 0);
     this.cpuSprite.setRotation(0);
+    this.cpuSprite.clearTint();
     this.inputMgr.resetPointerTarget();
     this.inputMgr.clearHolds();
     this.cancelCharge();
@@ -1947,9 +2209,12 @@ export class HanetsukiScene extends Phaser.Scene {
     this.timingRingSprite.setVisible(false);
     this.clearHaneTrail();
 
-    this.serveTimer = 0.85;
+    this.serveTimer = 0.88;
     this.audio.playRoundStart();
-    this.showBanner(`第 ${this.round} 戦！`, 0.95);
+    const bannerLabel = this.round === 1 ? '勝負開始！ 第1戦' : `第 ${this.round} 戦！`;
+    this.showBanner(bannerLabel, 0.98);
+    // Celebratory sakura petal swirl in the courtyard at round start
+    this.spawnCelebrationBurst(this.camX, GROUND_Y - 190, 10, true);
     this.updateHudTexts();
   }
 
@@ -2067,17 +2332,32 @@ export class HanetsukiScene extends Phaser.Scene {
   }
 
   private showBanner(text: string, duration = 1.0): void {
+    const viewW = this.scale.width;
+    const isNarrow = viewW < 520;
+    this.bannerText.setFontSize(isNarrow ? '23px' : '36px');
     this.bannerText.setText(text);
-    const bw = Math.max(220, this.bannerText.width + 64);
-    const bh = 68;
+    const padX = isNarrow ? 44 : 86;
+    const bw = Math.min(viewW - 44, Math.max(isNarrow ? 210 : 250, this.bannerText.width + padX));
+    const bh = isNarrow ? 58 : 74;
+    const tail = isNarrow ? 12 : 22;
     this.bannerBg.clear();
-    this.bannerBg.fillStyle(0x461511, 0.9);
+    // Expressive Japanese ink-brush ribbon backing with tapered brush tails
+    this.bannerBg.fillStyle(0x160a08, 0.72);
+    this.bannerBg.fillRoundedRect(-bw / 2 - tail, -bh / 2 + 7, bw + tail * 2, bh - 14, 10);
+    this.bannerBg.fillStyle(0x521511, 0.94);
     this.bannerBg.fillRoundedRect(-bw / 2, -bh / 2, bw, bh, 16);
-    this.bannerBg.lineStyle(3, 0xffd97d, 1);
+    // Gold double frame + festive corner diamond accents
+    this.bannerBg.lineStyle(3.5, 0xffd97d, 1);
     this.bannerBg.strokeRoundedRect(-bw / 2, -bh / 2, bw, bh, 16);
+    this.bannerBg.lineStyle(1.5, 0xfff5d6, 0.55);
+    this.bannerBg.strokeRoundedRect(-bw / 2 + 6, -bh / 2 + 6, bw - 12, bh - 12, 11);
+    this.bannerBg.fillStyle(0xffd97d, 0.95);
+    this.bannerBg.fillCircle(-bw / 2 + 14, 0, isNarrow ? 4 : 5);
+    this.bannerBg.fillCircle(bw / 2 - 14, 0, isNarrow ? 4 : 5);
 
     this.bannerContainer.setVisible(true);
-    this.bannerContainer.setScale(0.85);
+    this.bannerContainer.setScale(1.22, 0.72);
+    this.bannerContainer.setAlpha(1);
     this.bannerTimer = duration;
   }
 
@@ -2097,11 +2377,13 @@ export class HanetsukiScene extends Phaser.Scene {
 
   public stepSimulation(dt: number): void {
     this.elapsedTime += dt;
+    this.updateLanternGlows();
     this.updatePetals(dt);
     this.updateCallouts(dt);
     this.updateBursts(dt);
     this.updateWindStreaks(dt);
     this.updateImpactRing(dt);
+    this.updateInkSplash(dt);
     this.updateSwingArcs(dt);
 
     const prevMode = this.inputMgr.getMode();
@@ -2118,10 +2400,15 @@ export class HanetsukiScene extends Phaser.Scene {
     if (this.bannerTimer > 0) {
       this.bannerTimer -= dt;
       this.bannerContainer.setScale(
-        Phaser.Math.Linear(this.bannerContainer.scaleX, 1, Math.min(1, dt * 14))
+        Phaser.Math.Linear(this.bannerContainer.scaleX, 1, Math.min(1, dt * 16)),
+        Phaser.Math.Linear(this.bannerContainer.scaleY, 1, Math.min(1, dt * 16))
       );
+      if (this.bannerTimer < 0.18) {
+        this.bannerContainer.setAlpha(Math.max(0, this.bannerTimer / 0.18));
+      }
       if (this.bannerTimer <= 0) {
         this.bannerContainer.setVisible(false);
+        this.bannerContainer.setAlpha(1);
       }
     }
 
@@ -2157,8 +2444,24 @@ export class HanetsukiScene extends Phaser.Scene {
       return;
     }
 
+    if (this.screen === 'celebration') {
+      this.celebrationTimer += dt;
+      this.updateConfetti(dt);
+      this.updateCelebrationCharacters(dt);
+      if (
+        this.celebrationTimer >= 2.45 ||
+        (this.celebrationTimer >= 0.75 &&
+          (input.confirmPressed || input.swingReleaseType !== null))
+      ) {
+        this.enterGameOverScreen();
+      }
+      return;
+    }
+
     if (this.screen === 'gameover') {
-      this.animateIdlePose();
+      this.updateConfetti(dt);
+      this.updateCelebrationCharacters(dt);
+      this.updateResultStampAnimation(dt);
       if (input.confirmPressed) {
         this.audio.playUiClick();
         this.startMatch();
@@ -2196,16 +2499,262 @@ export class HanetsukiScene extends Phaser.Scene {
     this.syncCharacterSprites();
   }
 
+  private updateLanternGlows(): void {
+    for (let i = 0; i < this.lanternGlows.length; i++) {
+      const g = this.lanternGlows[i];
+      const wave = 0.86 + Math.sin(this.elapsedTime * 2.2 + g.phase) * 0.14;
+      g.sprite.setAlpha(g.baseAlpha * wave);
+    }
+  }
+
+  private updateConfetti(dt: number): void {
+    const w = this.scale.width;
+    const h = this.scale.height;
+    for (let i = 0; i < this.confettiPool.length; i++) {
+      const c = this.confettiPool[i];
+      c.swayPhase += dt * 2.8;
+      c.sprite.x += (c.vx + Math.sin(c.swayPhase) * 42) * dt;
+      c.sprite.y += c.vy * dt;
+      c.sprite.rotation += c.rotSpeed * dt;
+      // 3D tumbling flutter effect via Y scale oscillation
+      const flutter = 0.35 + Math.abs(Math.sin(this.elapsedTime * c.flutterSpeed + c.swayPhase)) * 0.65;
+      c.sprite.setScale(c.baseScale, c.baseScale * flutter);
+      if (c.sprite.y > h + 28) {
+        c.sprite.y = -24;
+        c.sprite.x = Phaser.Math.Between(0, w);
+      }
+      if (c.sprite.x < -30) c.sprite.x = w + 24;
+      if (c.sprite.x > w + 30) c.sprite.x = -24;
+    }
+  }
+
+  private beginMatchCelebration(): void {
+    this.celebrationTimer = 0;
+    this.celebrationJumpCount = 0;
+    this.celebrationSparkTimer = 0;
+    this.playerX = PLAYER_RESULT_X;
+    this.cpuX = CPU_RESULT_X;
+    this.haneActive = false;
+    this.haneSprite.setVisible(false);
+    this.haneShadow.setVisible(false);
+    this.timingRingSprite.setVisible(false);
+    this.clearHaneTrail();
+
+    // Reset confetti across top of screen for dramatic celebratory shower
+    const w = this.scale.width;
+    const h = this.scale.height;
+    for (let i = 0; i < this.confettiPool.length; i++) {
+      this.confettiPool[i].sprite.setPosition(
+        Phaser.Math.Between(0, w),
+        Phaser.Math.Between(-h * 0.4, h * 0.6)
+      );
+    }
+
+    this.setScreen('celebration');
+    const playerWon = this.playerScore > this.cpuScore;
+    if (playerWon) {
+      this.audio.playVictory();
+      this.showBanner('🎊 決着！あかねの勝利！ 🎊', 2.2);
+      this.spawnCelebrationBurst(this.playerX, GROUND_Y - 140, 22, true);
+    } else {
+      this.audio.playDefeat();
+      this.showBanner('🖌️ 決着！すみれの勝利！ 🖌️', 2.2);
+      this.spawnCelebrationBurst(this.cpuX, GROUND_Y - 140, 20, true);
+    }
+    this.updateCelebrationCharacters(0);
+  }
+
+  private enterGameOverScreen(): void {
+    this.resultRevealTimer = 0;
+    this.resultStampPlayed = false;
+    this.bannerTimer = 0;
+    this.bannerContainer.setVisible(false);
+    this.setScreen('gameover');
+    this.updateCelebrationCharacters(0);
+  }
+
+  /**
+   * Animates the post-match Winner (joyful repeated jumps with squash-and-stretch,
+   * golden aura, and celebratory bursts) and Loser (dejected slumped sighing with
+   * comic gloom lines, dripping sweat drop, and ink-covered face clearly visible).
+   */
+  private updateCelebrationCharacters(dt: number): void {
+    const playerWon = this.playerScore > this.cpuScore;
+    const winnerSprite = playerWon ? this.playerSprite : this.cpuSprite;
+    const winnerShadow = playerWon ? this.playerShadow : this.cpuShadow;
+    const winnerTex = playerWon ? 'player_akane_result' : 'cpu_sumire_result';
+    const winnerX = playerWon ? this.playerX : this.cpuX;
+
+    const loserSprite = playerWon ? this.cpuSprite : this.playerSprite;
+    const loserShadow = playerWon ? this.cpuShadow : this.playerShadow;
+    const loserTex = playerWon ? 'cpu_sumire_result' : 'player_akane_result';
+    const loserX = playerWon ? this.cpuX : this.playerX;
+
+    // 1. Winner: Energetic rhythmic victory jumps!
+    const jumpPeriod = 0.62;
+    const jumpIdx = Math.floor(this.elapsedTime / jumpPeriod);
+    const phase = (this.elapsedTime % jumpPeriod) / jumpPeriod;
+
+    let wy = GROUND_Y;
+    let wsx = 0.66;
+    let wsy = 0.66;
+    let wrot = 0;
+    let heightNorm = 0;
+
+    if (phase < 0.16) {
+      // Anticipation crouch before leaping
+      const c = Math.sin((phase / 0.16) * Math.PI);
+      wy = GROUND_Y + c * 5;
+      wsx = 0.66 + c * 0.055;
+      wsy = 0.66 - c * 0.055;
+      wrot = 0;
+    } else if (phase < 0.84) {
+      // Joyful mid-air arc
+      const airT = (phase - 0.16) / 0.68;
+      heightNorm = Math.sin(airT * Math.PI);
+      wy = GROUND_Y - heightNorm * 76;
+      const stretch = Math.sin(airT * Math.PI) * 0.04;
+      wsx = 0.66 - stretch * 0.6;
+      wsy = 0.66 + stretch;
+      wrot = Math.sin(airT * Math.PI) * (jumpIdx % 2 === 0 ? -0.055 : 0.055);
+    } else {
+      // Bouncy landing squash
+      const l = Math.sin(((phase - 0.84) / 0.16) * Math.PI);
+      wy = GROUND_Y + l * 4;
+      wsx = 0.66 + l * 0.05;
+      wsy = 0.66 - l * 0.045;
+      wrot = 0;
+    }
+
+    // Trigger celebratory sparkles & dust puff on each new jump takeoff
+    if (this.screen === 'celebration' && phase >= 0.16 && phase < 0.24 && this.celebrationJumpCount <= jumpIdx) {
+      this.celebrationJumpCount = jumpIdx + 1;
+      this.spawnDustPuff(winnerX, GROUND_Y + 2, 0);
+      this.spawnCelebrationBurst(winnerX, GROUND_Y - 150, 12, false);
+      if (this.celebrationTimer < 2.1) {
+        this.audio.playJumpCheer();
+      }
+    }
+
+    this.setCharacterPose(winnerSprite, winnerTex, 0);
+    winnerSprite.clearTint();
+    winnerSprite.setPosition(winnerX, wy);
+    winnerSprite.setScale(wsx, wsy);
+    winnerSprite.setRotation(wrot);
+
+    winnerShadow.setPosition(winnerX, GROUND_Y + 4);
+    winnerShadow.setDisplaySize(96 * (1 - heightNorm * 0.36), 24 * (1 - heightNorm * 0.36));
+    winnerShadow.setAlpha(0.95 - heightNorm * 0.45);
+
+    // Radiant golden aura behind winner
+    this.winnerAuraSprite.setVisible(true);
+    this.winnerAuraSprite.setPosition(winnerX, wy - 115);
+    this.winnerAuraSprite.setRotation(this.elapsedTime * 0.7);
+    const auraPulse = 1.28 + Math.sin(this.elapsedTime * 5.2) * 0.14;
+    this.winnerAuraSprite.setScale(auraPulse);
+    this.winnerAuraSprite.setAlpha(0.62);
+
+    // Periodic ambient sparkles around winner during celebration
+    this.celebrationSparkTimer -= dt;
+    if (this.celebrationSparkTimer <= 0) {
+      this.celebrationSparkTimer = 0.22;
+      this.spawnChargeSpark(
+        winnerX + Phaser.Math.Between(-58, 58),
+        wy - Phaser.Math.Between(50, 210),
+        Math.random() < 0.5 ? 0xffe46b : 0xffb3cc
+      );
+    }
+
+    // 2. Loser: Slumped shoulders & hanging head (項垂れて残念がる) + comic gloom lines & sweat drop
+    const sigh = 0.5 + 0.5 * Math.sin(this.elapsedTime * 3.4);
+    const tremble = Math.sin(this.elapsedTime * 22) * 0.6;
+    const leanSign = playerWon ? -1 : 1; // droop slightly inward
+    this.setCharacterPose(loserSprite, loserTex, 1);
+    loserSprite.clearTint();
+    loserSprite.setPosition(loserX + tremble, GROUND_Y + sigh * 3);
+    loserSprite.setScale(0.66 + sigh * 0.018, 0.66 - sigh * 0.024);
+    loserSprite.setRotation(leanSign * (0.02 + sigh * 0.028));
+
+    loserShadow.setPosition(loserX, GROUND_Y + 4);
+    loserShadow.setDisplaySize(98, 24);
+    loserShadow.setAlpha(0.95);
+
+    // Comic gloom lines (|||) gently pulsing above/beside the slumped loser's head
+    this.loserGloomSprite.setVisible(true);
+    this.loserGloomSprite.setPosition(loserX + (playerWon ? 16 : -16), GROUND_Y - 216 + sigh * 6);
+    this.loserGloomSprite.setAlpha(0.76 + sigh * 0.2);
+
+    // Animated comic sweat drop sliding down beside the loser's temple
+    const sweatCycle = (this.elapsedTime * 0.85) % 1;
+    const sweatAlpha = sweatCycle < 0.15 ? sweatCycle / 0.15 : sweatCycle > 0.78 ? (1 - sweatCycle) / 0.22 : 1;
+    this.loserSweatSprite.setVisible(true);
+    this.loserSweatSprite.setPosition(
+      loserX + (playerWon ? 36 : -36),
+      GROUND_Y - 196 + sweatCycle * 34
+    );
+    this.loserSweatSprite.setAlpha(Math.max(0, sweatAlpha * 0.92));
+
+    this.syncCharacterFaceInk();
+  }
+
+  /** Dramatic slam-in calligraphy fortune stamp animation on the Result Screen */
+  private updateResultStampAnimation(dt: number): void {
+    this.resultRevealTimer += dt;
+    if (this.resultFortuneAura) {
+      this.resultFortuneAura.setRotation(this.elapsedTime * 0.65);
+      this.resultFortuneAura.setScale(
+        this.resultFortuneBaseScale * (1.38 + Math.sin(this.elapsedTime * 4.5) * 0.1)
+      );
+    }
+
+    const sp = this.resultFortuneSprite;
+    if (!sp) return;
+
+    const stampStart = 0.14;
+    const stampDur = 0.26;
+    if (this.resultRevealTimer < stampStart) {
+      sp.setAlpha(0);
+      sp.setScale(this.resultFortuneBaseScale * 2.15);
+      return;
+    }
+
+    const p = Phaser.Math.Clamp((this.resultRevealTimer - stampStart) / stampDur, 0, 1);
+    // Back-out overshoot curve for crisp hanko/calligraphy stamp feel
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    const eased = 1 + c3 * Math.pow(p - 1, 3) + c1 * Math.pow(p - 1, 2);
+    const scaleMult = Phaser.Math.Linear(2.15, 1.0, eased);
+    sp.setScale(this.resultFortuneBaseScale * Math.max(0.88, scaleMult));
+    sp.setAlpha(Math.min(1, p * 3.5));
+
+    if (!this.resultStampPlayed && p >= 0.78) {
+      this.resultStampPlayed = true;
+      this.audio.playFortuneStamp(this.playerScore);
+      this.shakeMaxTimer = 0.18;
+      this.shakeTimer = 0.18;
+      this.shakeIntensity = this.playerScore >= 4 ? 9 : 6;
+      const worldX = (this.resultFortuneX - this.worldOffsetX) / Math.max(this.worldZoom, 0.001);
+      const worldY = (this.resultFortuneY - this.worldOffsetY) / Math.max(this.worldZoom, 0.001);
+      this.spawnCelebrationBurst(worldX, worldY, this.playerScore === 0 ? 12 : 18, this.playerScore > 0);
+    }
+  }
+
   private animateIdlePose(): void {
     const bob = Math.sin(this.elapsedTime * 3.2) * 0.012;
     this.setCharacterPose(this.playerSprite, 'player_akane', 0);
     this.playerSprite.setPosition(this.playerX, GROUND_Y);
     this.playerSprite.setScale(0.66 - bob, 0.66 + bob);
     this.playerSprite.setRotation(0);
+    this.playerShadow.setPosition(this.playerX, GROUND_Y + 4);
+    this.playerShadow.setDisplaySize(96, 24);
+    this.playerShadow.setAlpha(1);
     this.setCharacterPose(this.cpuSprite, 'cpu_sumire', 0);
     this.cpuSprite.setPosition(this.cpuX, GROUND_Y);
     this.cpuSprite.setScale(0.66 + bob, 0.66 - bob);
     this.cpuSprite.setRotation(0);
+    this.cpuShadow.setPosition(this.cpuX, GROUND_Y + 4);
+    this.cpuShadow.setDisplaySize(96, 24);
+    this.cpuShadow.setAlpha(1);
     this.syncCharacterFaceInk();
   }
 
@@ -2227,7 +2776,17 @@ export class HanetsukiScene extends Phaser.Scene {
     }
 
     this.playerX = Phaser.Math.Clamp(this.playerX, PLAYER_MIN_X, PLAYER_MAX_X);
+    this.playerPrevVx = this.playerVx;
     this.playerVx = (this.playerX - prevX) / Math.max(dt, 0.001);
+
+    // Dynamic court dust puffs on sprinting or sharp direction changes
+    this.playerDustTimer = Math.max(0, this.playerDustTimer - dt);
+    const speed = Math.abs(this.playerVx);
+    const reversed = this.playerPrevVx * this.playerVx < -25000;
+    if ((reversed || speed > 290) && this.playerDustTimer <= 0) {
+      this.playerDustTimer = reversed ? 0.1 : 0.16;
+      this.spawnDustPuff(this.playerX, GROUND_Y + 2, -Math.sign(this.playerVx));
+    }
   }
 
   private updatePlayerChargeAndSwing(
@@ -2548,18 +3107,19 @@ export class HanetsukiScene extends Phaser.Scene {
       this.haneVy = vel.vy;
 
       if (isMaxCharge) {
-        this.hitStopTimer = 0.06;
-        this.shakeMaxTimer = 0.18;
-        this.shakeTimer = 0.18;
-        this.shakeIntensity = 9.5;
-        this.triggerImpactRing(this.haneX, this.haneY, 0x7ef6ff, 2.2);
-        this.spawnWindStreaks(this.haneX, this.haneY, this.haneVx, this.haneVy, 0x8ef4ff, 7);
+        this.hitStopTimer = 0.068;
+        this.shakeMaxTimer = 0.2;
+        this.shakeTimer = 0.2;
+        this.shakeIntensity = 10.5;
+        this.triggerImpactRing(this.haneX, this.haneY, 0x7ef6ff, 2.3, true);
+        this.spawnWindStreaks(this.haneX, this.haneY, this.haneVx, this.haneVy, 0x8ef4ff, 8);
         this.spawnCallout(this.haneX, this.haneY - 52, '天空パワーロブ！', '#8ef4ff', 32);
       } else if (isCharged) {
-        this.hitStopTimer = 0.035;
-        this.shakeMaxTimer = 0.12;
-        this.shakeTimer = 0.12;
-        this.shakeIntensity = 5.5;
+        this.hitStopTimer = 0.04;
+        this.shakeMaxTimer = 0.13;
+        this.shakeTimer = 0.13;
+        this.shakeIntensity = 6.0;
+        this.triggerImpactRing(this.haneX, this.haneY, 0xa8f0ff, 1.65, false);
         this.spawnWindStreaks(this.haneX, this.haneY, this.haneVx, this.haneVy, 0xa8f0ff, 4);
         this.spawnCallout(this.haneX, this.haneY - 46, '高ロブ！', '#a8f0ff', 27);
       } else {
@@ -2585,12 +3145,12 @@ export class HanetsukiScene extends Phaser.Scene {
       );
       this.haneVx = Math.max(vel.vx, 1750);
       this.haneVy = Phaser.Math.Clamp(vel.vy, -110, 45);
-      this.hitStopTimer = 0.085;
-      this.shakeMaxTimer = 0.24;
-      this.shakeTimer = 0.24;
-      this.shakeIntensity = 15;
-      this.triggerImpactRing(this.haneX, this.haneY, 0xffd24d, 2.7);
-      this.spawnWindStreaks(this.haneX, this.haneY, this.haneVx, this.haneVy, 0xffe46b, 9);
+      this.hitStopTimer = 0.09;
+      this.shakeMaxTimer = 0.26;
+      this.shakeTimer = 0.26;
+      this.shakeIntensity = 16;
+      this.triggerImpactRing(this.haneX, this.haneY, 0xffd24d, 2.8, true);
+      this.spawnWindStreaks(this.haneX, this.haneY, this.haneVx, this.haneVy, 0xffe46b, 10);
       this.spawnCallout(this.haneX, this.haneY - 54, '渾身の一撃！', '#ffdf4d', 36);
     } else if (isPerfect || isCharged) {
       // Fast, sharp drive targeting open front or deep court opposite Sumire
@@ -2633,14 +3193,12 @@ export class HanetsukiScene extends Phaser.Scene {
       );
       this.haneVx = vel.vx;
       this.haneVy = vel.vy;
-      this.hitStopTimer = 0.045 + power * 0.025;
-      this.shakeMaxTimer = 0.16;
-      this.shakeTimer = 0.16;
-      this.shakeIntensity = 7.5 + power * 5;
-      if (isCharged) {
-        this.triggerImpactRing(this.haneX, this.haneY, 0xffd966, 1.85 + power * 0.5);
-        this.spawnWindStreaks(this.haneX, this.haneY, this.haneVx, this.haneVy, 0xffe885, 5);
-      }
+      this.hitStopTimer = 0.05 + power * 0.025;
+      this.shakeMaxTimer = 0.17;
+      this.shakeTimer = 0.17;
+      this.shakeIntensity = 8.5 + power * 5;
+      this.triggerImpactRing(this.haneX, this.haneY, 0xffd966, 1.75 + power * 0.55, isCharged);
+      this.spawnWindStreaks(this.haneX, this.haneY, this.haneVx, this.haneVy, 0xffe885, isCharged ? 6 : 3);
       this.spawnCallout(
         this.haneX,
         this.haneY - 48,
@@ -2760,7 +3318,16 @@ export class HanetsukiScene extends Phaser.Scene {
       this.cpuX += Math.sign(diff) * Math.min(Math.abs(diff), cpuSpeed * dt);
     }
     this.cpuX = Phaser.Math.Clamp(this.cpuX, CPU_MIN_X, CPU_MAX_X);
+    this.cpuPrevVx = this.cpuVx;
     this.cpuVx = (this.cpuX - prevX) / Math.max(dt, 0.001);
+
+    this.cpuDustTimer = Math.max(0, this.cpuDustTimer - dt);
+    const cpuSpeedAbs = Math.abs(this.cpuVx);
+    const cpuReversed = this.cpuPrevVx * this.cpuVx < -25000;
+    if ((cpuReversed || cpuSpeedAbs > 310) && this.cpuDustTimer <= 0) {
+      this.cpuDustTimer = cpuReversed ? 0.12 : 0.2;
+      this.spawnDustPuff(this.cpuX, GROUND_Y + 2, -Math.sign(this.cpuVx));
+    }
 
     if (this.haneActive && this.haneLastHitter === 'player' && this.cpuSwingCooldown <= 0) {
       const strikeX = this.cpuX - 60;
@@ -2945,24 +3512,46 @@ export class HanetsukiScene extends Phaser.Scene {
     this.haneShadow.setScale(1 - heightRatio * 0.52);
     this.haneShadow.setAlpha(0.42 - heightRatio * 0.24);
 
-    // Emit periodic wind-cut streaks while a blazing charged shot slices through the air
-    if (this.haneIsPower || (this.haneIsSmash && speed > 1000)) {
+    // Emit periodic wind-cut streaks & festive trail sparks while a blazing shot or hot rally flies
+    if (this.haneIsPower || (this.haneIsSmash && speed > 1000) || this.rally >= 6) {
       this.haneWindEmitTimer -= dt;
       if (this.haneWindEmitTimer <= 0) {
-        this.haneWindEmitTimer = this.haneIsPower ? 0.032 : 0.06;
+        this.haneWindEmitTimer = this.haneIsPower ? 0.032 : 0.065;
         this.spawnWindStreaks(
           this.haneX,
           this.haneY,
           this.haneVx,
           this.haneVy,
-          this.haneIsLob ? 0x8ef4ff : 0xffe46b,
+          this.haneIsLob ? 0x8ef4ff : this.rally >= 8 ? 0xff7058 : 0xffe46b,
           1
         );
+        if (this.haneIsPower || this.rally >= 6) {
+          const b = this.acquireBurst();
+          if (b) {
+            const usePetal = this.rally >= 6 && Math.random() < 0.45;
+            b.active = true;
+            b.vx = -this.haneVx * 0.08 + Phaser.Math.FloatBetween(-40, 40);
+            b.vy = -this.haneVy * 0.08 + Phaser.Math.FloatBetween(-40, 40);
+            b.gravity = usePetal ? 60 : 0;
+            b.life = 0;
+            b.maxLife = 0.28;
+            b.startScale = usePetal ? 0.55 : 0.48;
+            b.rotSpeed = usePetal ? 5 : 0;
+            b.sprite.setTexture(usePetal ? 'petal_tex' : 'spark_tex');
+            b.sprite.setTint(
+              usePetal ? 0xffb8d0 : this.haneIsLob ? 0x7ef6ff : 0xffd24d
+            );
+            b.sprite.setPosition(this.haneX, this.haneY);
+            b.sprite.setScale(b.startScale);
+            b.sprite.setAlpha(0.85);
+            b.sprite.setVisible(true);
+          }
+        }
       }
     }
 
     // Pure GPU sprite trail + shuttlecock afterimages (zero per-frame Graphics tessellation)
-    const maxTrail = this.haneIsPower ? TRAIL_POOL_SIZE : this.haneIsSmash ? 14 : 8;
+    const maxTrail = this.haneIsPower ? TRAIL_POOL_SIZE : this.haneIsSmash || this.rally >= 6 ? 15 : 9;
     this.haneTrailPoints.push({ x: this.haneX, y: this.haneY, rot: angle });
     while (this.haneTrailPoints.length > maxTrail) {
       this.haneTrailPoints.shift();
@@ -2971,12 +3560,14 @@ export class HanetsukiScene extends Phaser.Scene {
     const trailTint = this.haneIsPower
       ? this.haneIsLob
         ? 0x6ceeff
-        : 0xffa824
+        : 0xff6b24
       : this.haneIsLob
         ? 0x7ce8ff
         : this.haneIsSmash
           ? 0xffe26a
-          : 0xfff5e0;
+          : this.rally >= 6
+            ? 0xff9ec4
+            : 0xfff5e0;
     const len = this.haneTrailPoints.length;
     for (let i = 0; i < TRAIL_POOL_SIZE; i++) {
       const dot = this.haneTrailSprites[i];
@@ -3180,6 +3771,11 @@ export class HanetsukiScene extends Phaser.Scene {
     this.clearHaneTrail();
     this.cancelCharge();
     this.audio.playMiss();
+    this.audio.playInkSplash();
+    this.triggerInkSplash(this.haneX, GROUND_Y - 10);
+    this.shakeMaxTimer = 0.16;
+    this.shakeTimer = 0.16;
+    this.shakeIntensity = 7.5;
 
     if (loser === 'player') {
       this.cpuScore += 1;
@@ -3272,6 +3868,15 @@ export class HanetsukiScene extends Phaser.Scene {
 
     this.renderPenaltyInkState();
 
+    // Animate snappy ink-splash stamp right as the scribble completes
+    if (this.penaltyStampSplash && this.penaltyStampSplash.visible) {
+      const elapsed = Math.max(0, this.penaltyTimer - 1.4);
+      const t = Phaser.Math.Clamp(elapsed / 0.35, 0, 1);
+      this.penaltyStampSplash.setScale(Phaser.Math.Linear(0.7, 1.55, t));
+      this.penaltyStampSplash.setAlpha(Math.max(0, (1 - t) * 0.52));
+      if (t >= 1) this.penaltyStampSplash.setVisible(false);
+    }
+
     if (!this.penaltyDone && this.penaltyTimer >= 1.4) {
       this.penaltyDone = true;
       const list = this.penaltyLoser === 'player' ? this.playerScribbles : this.cpuScribbles;
@@ -3279,6 +3884,15 @@ export class HanetsukiScene extends Phaser.Scene {
       this.refreshHudInk();
       this.refreshCharacterFaceInk();
       this.penaltyContinueText.setVisible(true);
+      this.audio.playInkSplash();
+      if (this.penaltyStampSplash) {
+        this.penaltyStampSplash.setVisible(true);
+        this.penaltyStampSplash.setScale(0.7);
+        this.penaltyStampSplash.setAlpha(0.55);
+      }
+      this.shakeMaxTimer = 0.14;
+      this.shakeTimer = 0.14;
+      this.shakeIntensity = 6;
     }
 
     if (this.penaltyDone && (this.penaltyTimer >= 2.65 || skipPressed)) {
@@ -3288,12 +3902,7 @@ export class HanetsukiScene extends Phaser.Scene {
 
   private advanceAfterPenalty(): void {
     if (this.round >= MAX_ROUNDS) {
-      this.setScreen('gameover');
-      if (this.playerScore > this.cpuScore) {
-        this.audio.playVictory();
-      } else {
-        this.audio.playDefeat();
-      }
+      this.beginMatchCelebration();
       return;
     }
 
@@ -3302,11 +3911,92 @@ export class HanetsukiScene extends Phaser.Scene {
     this.beginRound();
   }
 
+  /** Helper for deterministic verification of any 0..5 win outcome & fortune calligraphy */
+  public forceMatchEnd(playerWins: number): void {
+    const wins = Phaser.Math.Clamp(Math.round(playerWins), 0, MAX_ROUNDS);
+    const losses = MAX_ROUNDS - wins;
+    this.round = MAX_ROUNDS;
+    this.playerScore = wins;
+    this.cpuScore = losses;
+    this.playerScribbles = [];
+    for (let i = 0; i < losses; i++) {
+      this.playerScribbles.push(SCRIBBLE_CATALOG[i % SCRIBBLE_CATALOG.length].type);
+    }
+    this.cpuScribbles = [];
+    for (let i = 0; i < wins; i++) {
+      this.cpuScribbles.push(SCRIBBLE_CATALOG[i % SCRIBBLE_CATALOG.length].type);
+    }
+    this.updateHudTexts();
+    this.refreshHudInk();
+    this.refreshCharacterFaceInk();
+    this.beginMatchCelebration();
+  }
+
   private acquireBurst(): BurstParticle | null {
     for (let i = 0; i < this.burstPool.length; i++) {
       if (!this.burstPool[i].active) return this.burstPool[i];
     }
     return null;
+  }
+
+  private spawnDustPuff(x: number, y: number, dirX: number): void {
+    const count = dirX === 0 ? 3 : 2;
+    for (let i = 0; i < count; i++) {
+      const b = this.acquireBurst();
+      if (!b) break;
+      const spreadX = dirX === 0 ? Phaser.Math.FloatBetween(-90, 90) : dirX * Phaser.Math.FloatBetween(35, 95);
+      b.active = true;
+      b.vx = spreadX + Phaser.Math.FloatBetween(-18, 18);
+      b.vy = Phaser.Math.FloatBetween(-58, -22);
+      b.gravity = 90;
+      b.life = 0;
+      b.maxLife = Phaser.Math.FloatBetween(0.28, 0.42);
+      b.startScale = Phaser.Math.FloatBetween(0.45, 0.72);
+      b.rotSpeed = Phaser.Math.FloatBetween(-2.2, 2.2);
+      b.sprite.setTexture('dust_puff_tex');
+      b.sprite.setTint(0xf8e7cc);
+      b.sprite.setPosition(x + Phaser.Math.FloatBetween(-14, 14), y);
+      b.sprite.setScale(b.startScale);
+      b.sprite.setAlpha(0.68);
+      b.sprite.setVisible(true);
+    }
+  }
+
+  private spawnCelebrationBurst(x: number, y: number, count: number, festive: boolean): void {
+    for (let i = 0; i < count; i++) {
+      const b = this.acquireBurst();
+      if (!b) break;
+      const a = (i / Math.max(1, count)) * Math.PI * 2 + Phaser.Math.FloatBetween(-0.25, 0.25);
+      const spd = Phaser.Math.FloatBetween(110, 320);
+      b.active = true;
+      b.vx = Math.cos(a) * spd;
+      b.vy = Math.sin(a) * spd - 110;
+      b.gravity = festive ? 260 : 380;
+      b.life = 0;
+      b.maxLife = Phaser.Math.FloatBetween(0.55, 0.95);
+      b.startScale = Phaser.Math.FloatBetween(0.65, 1.15);
+      b.rotSpeed = Phaser.Math.FloatBetween(-5, 5);
+      if (festive) {
+        const roll = i % 3;
+        if (roll === 0) {
+          b.sprite.setTexture('confetti_tex');
+          b.sprite.setTint(CONFETTI_COLORS[i % CONFETTI_COLORS.length]);
+        } else if (roll === 1) {
+          b.sprite.setTexture('petal_tex');
+          b.sprite.setTint(0xffbfd4);
+        } else {
+          b.sprite.setTexture('spark_tex');
+          b.sprite.setTint(0xffe46b);
+        }
+      } else {
+        b.sprite.setTexture(i % 2 === 0 ? 'ink_drop_tex' : 'spark_tex');
+        b.sprite.setTint(i % 2 === 0 ? 0x161214 : 0xd93848);
+      }
+      b.sprite.setPosition(x, y);
+      b.sprite.setScale(b.startScale);
+      b.sprite.setAlpha(0.95);
+      b.sprite.setVisible(true);
+    }
   }
 
   private spawnChargeSpark(x: number, y: number, tint: number): void {
@@ -3319,6 +4009,7 @@ export class HanetsukiScene extends Phaser.Scene {
     b.life = 0;
     b.maxLife = 0.32;
     b.startScale = 0.65;
+    b.rotSpeed = 0;
     b.sprite.setTexture('spark_tex');
     b.sprite.setTint(tint);
     b.sprite.setPosition(x, y);
@@ -3328,29 +4019,33 @@ export class HanetsukiScene extends Phaser.Scene {
   }
 
   private spawnHitBurst(x: number, y: number, isPerfect: boolean, isMaxPower: boolean): void {
-    const count = isMaxPower ? 18 : isPerfect ? 12 : 6;
+    const count = isMaxPower ? 22 : isPerfect ? 14 : 7;
     for (let i = 0; i < count; i++) {
       const b = this.acquireBurst();
       if (!b) break;
       const a = (i / count) * Math.PI * 2 + Phaser.Math.FloatBetween(-0.2, 0.2);
       const spd = Phaser.Math.FloatBetween(
-        isMaxPower ? 180 : isPerfect ? 140 : 80,
-        isMaxPower ? 390 : isPerfect ? 300 : 185
+        isMaxPower ? 185 : isPerfect ? 145 : 85,
+        isMaxPower ? 410 : isPerfect ? 315 : 195
       );
-      const useInk = isMaxPower && i % 3 === 0;
-      const key = useInk ? 'ink_drop_tex' : isPerfect || isMaxPower ? 'spark_tex' : 'petal_tex';
+      const useInk = isMaxPower && i % 4 === 0;
+      const usePetal = !useInk && i % 3 === 1;
+      const key = useInk ? 'ink_drop_tex' : usePetal ? 'petal_tex' : 'spark_tex';
       b.active = true;
       b.vx = Math.cos(a) * spd;
       b.vy = Math.sin(a) * spd - 45;
-      b.gravity = 340;
+      b.gravity = usePetal ? 160 : 340;
       b.life = 0;
-      b.maxLife = isMaxPower ? 0.5 : isPerfect ? 0.42 : 0.34;
-      b.startScale = isMaxPower ? 1.2 : isPerfect ? 0.95 : 0.72;
+      b.maxLife = isMaxPower ? 0.54 : isPerfect ? 0.44 : 0.35;
+      b.startScale = isMaxPower ? 1.2 : isPerfect ? 0.96 : 0.72;
+      b.rotSpeed = usePetal ? Phaser.Math.FloatBetween(-6, 6) : 0;
       b.sprite.setTexture(key);
       if (useInk) {
         b.sprite.clearTint();
       } else if (isMaxPower && this.haneIsLob) {
         b.sprite.setTint(0x7eeeff);
+      } else if (isMaxPower && !usePetal) {
+        b.sprite.setTint(i % 2 === 0 ? 0xffd24d : 0xff5a36);
       } else {
         b.sprite.clearTint();
       }
@@ -3373,9 +4068,9 @@ export class HanetsukiScene extends Phaser.Scene {
       slot = this.calloutPool[0];
     }
     slot.active = true;
-    slot.vy = -65;
+    slot.vy = -68;
     slot.life = 0;
-    slot.maxLife = 0.65;
+    slot.maxLife = 0.68;
     slot.text.setText(label);
     slot.text.setFontSize(`${size}px`);
     slot.text.setColor(color);
@@ -3384,7 +4079,13 @@ export class HanetsukiScene extends Phaser.Scene {
     slot.text.setVisible(true);
   }
 
-  private triggerImpactRing(x: number, y: number, tint: number, maxScale: number): void {
+  private triggerImpactRing(
+    x: number,
+    y: number,
+    tint: number,
+    maxScale: number,
+    doubleRing = false
+  ): void {
     this.impactRingMaxTimer = 0.28;
     this.impactRingTimer = this.impactRingMaxTimer;
     this.impactRingMaxScale = maxScale;
@@ -3393,17 +4094,95 @@ export class HanetsukiScene extends Phaser.Scene {
     this.impactRingSprite.setScale(0.35);
     this.impactRingSprite.setAlpha(0.95);
     this.impactRingSprite.setVisible(true);
+
+    if (doubleRing) {
+      this.impactRing2MaxTimer = 0.38;
+      this.impactRing2Timer = this.impactRing2MaxTimer;
+      this.impactRing2MaxScale = maxScale * 1.32;
+      this.impactRing2Sprite.setPosition(x, y);
+      this.impactRing2Sprite.setTint(0xfff5d6);
+      this.impactRing2Sprite.setScale(0.2);
+      this.impactRing2Sprite.setAlpha(0.82);
+      this.impactRing2Sprite.setVisible(true);
+
+      this.impactFlashTimer = 0.14;
+      this.impactFlashSprite.setPosition(x, y);
+      this.impactFlashSprite.setTint(tint);
+      this.impactFlashSprite.setScale(1.1);
+      this.impactFlashSprite.setAlpha(0.85);
+      this.impactFlashSprite.setVisible(true);
+    }
   }
 
   private updateImpactRing(dt: number): void {
-    if (this.impactRingTimer <= 0) return;
-    this.impactRingTimer = Math.max(0, this.impactRingTimer - dt);
-    const t = 1 - this.impactRingTimer / Math.max(this.impactRingMaxTimer, 0.01);
-    const ease = 1 - (1 - t) * (1 - t);
-    this.impactRingSprite.setScale(Phaser.Math.Linear(0.35, this.impactRingMaxScale, ease));
-    this.impactRingSprite.setAlpha(1 - t);
-    if (this.impactRingTimer <= 0) {
-      this.impactRingSprite.setVisible(false);
+    if (this.impactRingTimer > 0) {
+      this.impactRingTimer = Math.max(0, this.impactRingTimer - dt);
+      const t = 1 - this.impactRingTimer / Math.max(this.impactRingMaxTimer, 0.01);
+      const ease = 1 - (1 - t) * (1 - t);
+      this.impactRingSprite.setScale(Phaser.Math.Linear(0.35, this.impactRingMaxScale, ease));
+      this.impactRingSprite.setAlpha(1 - t);
+      if (this.impactRingTimer <= 0) {
+        this.impactRingSprite.setVisible(false);
+      }
+    }
+    if (this.impactRing2Timer > 0) {
+      this.impactRing2Timer = Math.max(0, this.impactRing2Timer - dt);
+      const t = 1 - this.impactRing2Timer / Math.max(this.impactRing2MaxTimer, 0.01);
+      const ease = 1 - (1 - t) * (1 - t);
+      this.impactRing2Sprite.setScale(Phaser.Math.Linear(0.2, this.impactRing2MaxScale, ease));
+      this.impactRing2Sprite.setAlpha((1 - t) * 0.8);
+      if (this.impactRing2Timer <= 0) {
+        this.impactRing2Sprite.setVisible(false);
+      }
+    }
+    if (this.impactFlashTimer > 0) {
+      this.impactFlashTimer = Math.max(0, this.impactFlashTimer - dt);
+      const ratio = this.impactFlashTimer / 0.14;
+      this.impactFlashSprite.setScale(0.75 + (1 - ratio) * 0.75);
+      this.impactFlashSprite.setAlpha(ratio * 0.85);
+      if (this.impactFlashTimer <= 0) {
+        this.impactFlashSprite.setVisible(false);
+      }
+    }
+  }
+
+  private triggerInkSplash(x: number, y: number): void {
+    this.inkSplashTimer = 0.42;
+    this.inkSplashSprite.setPosition(x, y);
+    this.inkSplashSprite.setRotation(Phaser.Math.FloatBetween(0, Math.PI * 2));
+    this.inkSplashSprite.setScale(0.5);
+    this.inkSplashSprite.setAlpha(0.92);
+    this.inkSplashSprite.setVisible(true);
+    for (let i = 0; i < 8; i++) {
+      const b = this.acquireBurst();
+      if (!b) break;
+      const ang = Phaser.Math.FloatBetween(-Math.PI * 0.92, -Math.PI * 0.08);
+      const spd = Phaser.Math.FloatBetween(90, 240);
+      b.active = true;
+      b.vx = Math.cos(ang) * spd;
+      b.vy = Math.sin(ang) * spd;
+      b.gravity = 420;
+      b.life = 0;
+      b.maxLife = 0.42;
+      b.startScale = Phaser.Math.FloatBetween(0.55, 0.95);
+      b.rotSpeed = 0;
+      b.sprite.setTexture('ink_drop_tex');
+      b.sprite.clearTint();
+      b.sprite.setPosition(x, y);
+      b.sprite.setScale(b.startScale);
+      b.sprite.setAlpha(0.92);
+      b.sprite.setVisible(true);
+    }
+  }
+
+  private updateInkSplash(dt: number): void {
+    if (this.inkSplashTimer <= 0) return;
+    this.inkSplashTimer = Math.max(0, this.inkSplashTimer - dt);
+    const t = 1 - this.inkSplashTimer / 0.42;
+    this.inkSplashSprite.setScale(Phaser.Math.Linear(0.5, 1.35, 1 - (1 - t) * (1 - t)));
+    this.inkSplashSprite.setAlpha((1 - t) * 0.85);
+    if (this.inkSplashTimer <= 0) {
+      this.inkSplashSprite.setVisible(false);
     }
   }
 
@@ -3522,6 +4301,9 @@ export class HanetsukiScene extends Phaser.Scene {
       b.vy += b.gravity * dt;
       b.sprite.x += b.vx * dt;
       b.sprite.y += b.vy * dt;
+      if (b.rotSpeed !== 0) {
+        b.sprite.rotation += b.rotSpeed * dt;
+      }
       const t = b.life / b.maxLife;
       b.sprite.setScale(b.startScale * (1 - t * 0.8));
       b.sprite.setAlpha(1 - t);
@@ -3544,6 +4326,7 @@ export class HanetsukiScene extends Phaser.Scene {
       lives: Math.max(0, MAX_ROUNDS - this.cpuScore),
       cameraX: Math.round(this.camX),
       inputMode: this.inputMgr ? this.inputMgr.getMode() : 'mouse',
+      fortuneRank: getFortuneForWins(this.playerScore).rank,
       playerScribbles: [...this.playerScribbles],
       cpuScribbles: [...this.cpuScribbles],
       player: {
@@ -3598,6 +4381,9 @@ export class HanetsukiScene extends Phaser.Scene {
       },
       forceRoundEnd(loser: Side): void {
         self.finishRound(loser);
+      },
+      forceMatchEnd(playerWins: number): void {
+        self.forceMatchEnd(playerWins);
       },
     };
   }
